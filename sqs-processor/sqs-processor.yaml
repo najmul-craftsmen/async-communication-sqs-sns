@@ -1,0 +1,486 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  SQS -> EventBridge Pipe -> Step Functions -> DynamoDB (good messages)
+                                            -> SNS Email (bad messages)
+  DLQ -> CloudWatch Alarm -> SNS Email (failed messages alert)
+# =============================================================================
+# PARAMETERS  (customise before deploy)
+# =============================================================================
+Parameters:
+  AdminEmail:
+    Type: String
+    Default: najmul.hasan@craftsmensoftware.com
+    Description: Email address that receives bad-message alerts and DLQ alerts.
+
+  Environment:
+    Type: String
+    Default: prod
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment tag.
+
+  ProjectName:
+    Type: String
+    Default: sqs-pipe-sfn-processor
+    Description: Used for resource names and Cost Allocation Tag.
+
+# =============================================================================
+# RESOURCES
+# =============================================================================
+Resources:
+  # ---------------------------------------------------------------------------
+  # 1. DYNAMODB TABLE  —  stores every valid ("good") message
+  # ---------------------------------------------------------------------------
+  MessagesTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Delete # change to Retain for real prod
+    Properties:
+      TableName: !Sub "${ProjectName}-good-messages"
+      BillingMode: PAY_PER_REQUEST # no idle cost, scales automatically
+      AttributeDefinitions:
+        - AttributeName: messageId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: messageId
+          KeyType: HASH
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ---------------------------------------------------------------------------
+  # 2. SNS TOPIC  —  single topic for bad-message alerts + DLQ alerts
+  # ---------------------------------------------------------------------------
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${ProjectName}-alerts"
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  AdminEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: email
+      Endpoint: !Ref AdminEmail
+    # NOTE: AWS sends a confirmation email after deploy.
+    # Admin MUST click "Confirm subscription" before alerts are delivered.
+
+  # ---------------------------------------------------------------------------
+  # 3. SQS — Dead Letter Queue + Primary Queue
+  # ---------------------------------------------------------------------------
+  DeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${ProjectName}-dlq"
+      MessageRetentionPeriod: 1209600 # 14 days (seconds)
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  PrimaryQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${ProjectName}-primary-queue"
+      # Must be >= Step Functions execution time.
+      # Express WF can run up to 5 min; 360 s = 6 min for safety.
+      VisibilityTimeout: 30
+      MessageRetentionPeriod: 604800 # 7 days
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt DeadLetterQueue.Arn
+        # After 3 failed receive attempts the message moves to DLQ
+        maxReceiveCount: 3
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ---------------------------------------------------------------------------
+  # 4. CLOUDWATCH ALARM on DLQ  —  fires SNS email when DLQ gets any message
+  # ---------------------------------------------------------------------------
+  DLQAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-dlq-has-messages"
+      AlarmDescription: >
+        One or more messages landed in the Dead Letter Queue.
+        These messages failed processing 3 times and need manual review.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt DeadLetterQueue.QueueName
+      Statistic: Maximum
+      Period: 60 # check every 60 seconds
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+
+  # ---------------------------------------------------------------------------
+  # 5. IAM ROLE — Step Functions State Machine
+  #    Needs: DynamoDB PutItem + SNS Publish
+  # ---------------------------------------------------------------------------
+  StateMachineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-sfn-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: states.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: SfnInlinePolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # Write good messages to DynamoDB
+              - Effect: Allow
+                Action: dynamodb:PutItem
+                Resource: !GetAtt MessagesTable.Arn
+              # Publish bad-message alerts to SNS
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref AlertTopic
+              # Send processing failures to DLQ
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt DeadLetterQueue.Arn
+              # Write logs to CloudWatch (for debugging)
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogDelivery
+                  - logs:GetLogDelivery
+                  - logs:UpdateLogDelivery
+                  - logs:DeleteLogDelivery
+                  - logs:ListLogDeliveries
+                  - logs:PutLogEvents
+                  - logs:PutResourcePolicy
+                  - logs:DescribeResourcePolicies
+                  - logs:DescribeLogGroups
+                Resource: "*"
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ---------------------------------------------------------------------------
+  # 6. CLOUDWATCH LOG GROUP — Step Functions execution logs
+  # ---------------------------------------------------------------------------
+  SfnLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: !Sub "/aws/states/${ProjectName}"
+      RetentionInDays: 7
+
+  # ---------------------------------------------------------------------------
+  # 7. STEP FUNCTIONS STATE MACHINE (Express Workflow — no Lambda)
+  #
+  #  Flow per batch:
+  #    Map (iterate each SQS record)
+  #      └─ ParseBody     (Pass — States.StringToJson on $.body)
+  #      └─ IsGoodMessage (Choice on $.parsedBody.status)
+  #            "good"  ──► DynamoPutItem
+  #            (else)  ──► SnsPublish
+  #
+  #  Input from EventBridge Pipe (array of SQS records):
+  #  [
+  #    {
+  #      "messageId": "<SQS-native-id>",
+  #      "body": "{\"messageId\":\"abc\",\"status\":\"good\",\"data\":\"hello\"}"
+  #    },
+  #    ...
+  #  ]
+  # ---------------------------------------------------------------------------
+  MessageProcessorSM:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: !Sub "${ProjectName}-processor"
+      StateMachineType: EXPRESS # cheaper + faster; ideal for high-throughput
+      RoleArn: !GetAtt StateMachineRole.Arn
+
+      # Logging — ALL levels so you can debug every execution
+      LoggingConfiguration:
+        Level: ALL
+        IncludeExecutionData: true
+        Destinations:
+          - CloudWatchLogsLogGroup:
+              LogGroupArn: !GetAtt SfnLogGroup.Arn
+
+      # ASL definition — Amazon States Language (JSON embedded in YAML)
+      Definition:
+        Comment: >
+          Processes a batch of SQS messages. Good messages go to DynamoDB.
+          Bad messages trigger an SNS admin alert.
+
+        # Top-level state: Wrap array input so Catch can attach error details
+        StartAt: WrapBatch
+        States:
+          WrapBatch:
+            Type: Pass
+            Parameters:
+              batch.$: "$"
+            Next: ProcessBatch
+
+          ProcessBatch:
+            Type: Map
+            # The Pipe sends the whole batch as the root array input ($)
+            ItemsPath: "$.batch"
+            # Process up to 10 messages in parallel (covers batch of 5 or 10)
+            MaxConcurrency: 10
+            # Discard Map output — we only care about side effects (DDB + SNS)
+            ResultPath: "$.mapResult"
+            Retry:
+              - ErrorEquals:
+                  - States.ALL
+                IntervalSeconds: 2
+                MaxAttempts: 3
+                BackoffRate: 2
+            Catch:
+              - ErrorEquals:
+                  - States.ALL
+                ResultPath: "$.error"
+                Next: SendBatchToDlq
+            Iterator:
+              StartAt: ParseMessageBody
+              States:
+                # -----------------------------------------------------------
+                # Step 1: Parse the stringified SQS body into a JSON object
+                # -----------------------------------------------------------
+                ParseMessageBody:
+                  Type: Pass
+                  Parameters:
+                    sqsMessageId.$: "$.messageId"
+                    body.$: "$.body"
+                    parsedBody.$: "States.StringToJson($.body)"
+                  Next: IsGoodMessage
+
+                # -----------------------------------------------------------
+                # Step 2: Route on status field
+                # -----------------------------------------------------------
+                IsGoodMessage:
+                  Type: Choice
+                  Choices:
+                    - Variable: "$.parsedBody.status"
+                      StringEquals: "good"
+                      Next: SaveGoodMessage
+                  # Any message that is NOT "good" is treated as bad
+                  Default: AlertBadMessage
+
+                # -----------------------------------------------------------
+                # Step 3a: Save good message to DynamoDB
+                # -----------------------------------------------------------
+                SaveGoodMessage:
+                  Type: Task
+                  Resource: "arn:aws:states:::dynamodb:putItem"
+                  Parameters:
+                    TableName: !Ref MessagesTable
+                    Item:
+                      messageId:
+                        S.$: "$.parsedBody.messageId"
+                      status:
+                        S.$: "$.parsedBody.status"
+                      data:
+                        S.$: "$.parsedBody.data"
+                      sqsMessageId:
+                        S.$: "$.sqsMessageId"
+                      processedAt:
+                        S.$: "$$.Execution.StartTime"
+                  # Discard DynamoDB response — we don't need it downstream
+                  ResultPath: "$.ddbResult"
+                  Retry:
+                    - ErrorEquals:
+                        - States.ALL
+                      IntervalSeconds: 2
+                      MaxAttempts: 3
+                      BackoffRate: 2
+                  Catch:
+                    - ErrorEquals:
+                        - States.ALL
+                      ResultPath: "$.error"
+                      Next: SendToDlq
+                  End: true
+
+                # -----------------------------------------------------------
+                # Step 3b: Alert admin about bad message via SNS
+                # -----------------------------------------------------------
+                AlertBadMessage:
+                  Type: Task
+                  Resource: "arn:aws:states:::sns:publish"
+                  Parameters:
+                    TopicArn: !Ref AlertTopic
+                    Subject: "Bad Message"
+                    Message:
+                      Input:
+                        alert: "A message failed validation and was NOT saved to DynamoDB."
+                        rawBody.$: "$.body"
+                        sqsMessageId.$: "$.sqsMessageId"
+                        detectedAt.$: "$$.Execution.StartTime"
+                  ResultPath: "$.snsResult"
+                  Retry:
+                    - ErrorEquals:
+                        - States.ALL
+                      IntervalSeconds: 2
+                      MaxAttempts: 3
+                      BackoffRate: 2
+                  Catch:
+                    - ErrorEquals:
+                        - States.ALL
+                      ResultPath: "$.error"
+                      Next: SendToDlq
+                  End: true
+
+                SendToDlq:
+                  Type: Task
+                  Resource: "arn:aws:states:::sqs:sendMessage"
+                  Parameters:
+                    QueueUrl: !Ref DeadLetterQueue
+                    MessageBody:
+                      error.$: "$.error"
+                      rawBody.$: "$.body"
+                      sqsMessageId.$: "$.sqsMessageId"
+                      detectedAt.$: "$$.Execution.StartTime"
+                  ResultPath: "$.dlqResult"
+                  End: true
+
+            # After all items in the batch are processed, end the execution
+            End: true
+
+          SendBatchToDlq:
+            Type: Task
+            Resource: "arn:aws:states:::sqs:sendMessage"
+            Parameters:
+              QueueUrl: !Ref DeadLetterQueue
+              MessageBody:
+                error.$: "$.error"
+                rawBatch.$: "$.batch"
+                detectedAt.$: "$$.Execution.StartTime"
+            ResultPath: "$.dlqResult"
+            End: true
+
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ---------------------------------------------------------------------------
+  # 8. IAM ROLE — EventBridge Pipe
+  #    Needs: SQS receive/delete + Step Functions StartExecution
+  # ---------------------------------------------------------------------------
+  PipeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-pipe-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: pipes.amazonaws.com
+            Action: sts:AssumeRole
+            # Restrict to this account+region to prevent confused-deputy attack
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: PipeInlinePolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # Read and delete messages from the primary SQS queue
+              - Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                Resource: !GetAtt PrimaryQueue.Arn
+              # Start the Express Workflow (FIRE_AND_FORGET = StartExecution)
+              - Effect: Allow
+                Action: states:StartExecution
+                Resource: !Ref MessageProcessorSM
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ---------------------------------------------------------------------------
+  # 9. EVENTBRIDGE PIPE  —  SQS (source) → Step Functions (target)
+  #    Batch size 5, no Lambda/filter needed
+  # ---------------------------------------------------------------------------
+  SqsToSfnPipe:
+    Type: AWS::Pipes::Pipe
+    Properties:
+      Name: !Sub "${ProjectName}-pipe"
+      RoleArn: !GetAtt PipeRole.Arn
+
+      # Source: Primary SQS Queue
+      Source: !GetAtt PrimaryQueue.Arn
+      SourceParameters:
+        SqsQueueParameters:
+          BatchSize: 5
+          # Wait up to 5 s to accumulate a full batch before invoking SFN.
+          # Reduces Step Functions invocations at a tiny latency cost.
+          MaximumBatchingWindowInSeconds: 5
+
+      # Target: Step Functions Express Workflow
+      Target: !Ref MessageProcessorSM
+      TargetParameters:
+        StepFunctionStateMachineParameters:
+          # FIRE_AND_FORGET is REQUIRED for Express Workflows.
+          # REQUEST_RESPONSE is only valid for Standard Workflows.
+          InvocationType: FIRE_AND_FORGET
+
+      Tags:
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
+
+# =============================================================================
+# OUTPUTS  (printed after deploy — useful for testing)
+# =============================================================================
+Outputs:
+  PrimaryQueueUrl:
+    Description: Send test messages to this SQS URL
+    Value: !Ref PrimaryQueue
+
+  PrimaryQueueArn:
+    Description: ARN of the primary SQS queue
+    Value: !GetAtt PrimaryQueue.Arn
+
+  DeadLetterQueueUrl:
+    Description: Inspect failed messages here
+    Value: !Ref DeadLetterQueue
+
+  DynamoTableName:
+    Description: Scan this table to verify good messages were saved
+    Value: !Ref MessagesTable
+
+  StateMachineArn:
+    Description: Step Functions ARN — view executions in AWS Console
+    Value: !Ref MessageProcessorSM
+
+  AlertTopicArn:
+    Description: SNS Topic ARN for alerts
+    Value: !Ref AlertTopic
+
+  CostExplorerNote:
+    Description: >
+      In AWS Cost Explorer → Tags → activate tag "Project".
+      Then filter by Project = sqs-pipe-sfn-processor to see
+      total spend across ALL resources in this stack.
+    Value: !Sub "Filter Cost Explorer by tag Project=${ProjectName}"
