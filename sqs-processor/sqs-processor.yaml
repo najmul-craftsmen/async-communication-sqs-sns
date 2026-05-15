@@ -90,7 +90,7 @@ Resources:
       QueueName: !Sub "${ProjectName}-primary-queue"
       # Must be >= Step Functions execution time.
       # Express WF can run up to 5 min; 360 s = 6 min for safety.
-      VisibilityTimeout: 30
+      VisibilityTimeout: 360
       MessageRetentionPeriod: 604800 # 7 days
       RedrivePolicy:
         deadLetterTargetArn: !GetAtt DeadLetterQueue.Arn
@@ -154,10 +154,6 @@ Resources:
               - Effect: Allow
                 Action: sns:Publish
                 Resource: !Ref AlertTopic
-              # Send processing failures to DLQ
-              - Effect: Allow
-                Action: sqs:SendMessage
-                Resource: !GetAtt DeadLetterQueue.Arn
               # Write logs to CloudWatch (for debugging)
               - Effect: Allow
                 Action:
@@ -227,34 +223,17 @@ Resources:
           Processes a batch of SQS messages. Good messages go to DynamoDB.
           Bad messages trigger an SNS admin alert.
 
-        # Top-level state: Wrap array input so Catch can attach error details
-        StartAt: WrapBatch
+        # Top-level state: Map iterates over the array sent by EventBridge Pipe
+        StartAt: ProcessBatch
         States:
-          WrapBatch:
-            Type: Pass
-            Parameters:
-              batch.$: "$"
-            Next: ProcessBatch
-
           ProcessBatch:
             Type: Map
             # The Pipe sends the whole batch as the root array input ($)
-            ItemsPath: "$.batch"
+            ItemsPath: "$"
             # Process up to 10 messages in parallel (covers batch of 5 or 10)
             MaxConcurrency: 10
             # Discard Map output — we only care about side effects (DDB + SNS)
-            ResultPath: "$.mapResult"
-            Retry:
-              - ErrorEquals:
-                  - States.ALL
-                IntervalSeconds: 2
-                MaxAttempts: 3
-                BackoffRate: 2
-            Catch:
-              - ErrorEquals:
-                  - States.ALL
-                ResultPath: "$.error"
-                Next: SendBatchToDlq
+            ResultPath: "$"
             Iterator:
               StartAt: ParseMessageBody
               States:
@@ -265,8 +244,12 @@ Resources:
                   Type: Pass
                   Parameters:
                     sqsMessageId.$: "$.messageId"
-                    body.$: "$.body"
                     parsedBody.$: "States.StringToJson($.body)"
+                  # After this state the context looks like:
+                  # {
+                  #   "sqsMessageId": "abc-sqs-id",
+                  #   "parsedBody": { "messageId": "123", "status": "good", "data": "..." }
+                  # }
                   Next: IsGoodMessage
 
                 # -----------------------------------------------------------
@@ -302,17 +285,6 @@ Resources:
                         S.$: "$$.Execution.StartTime"
                   # Discard DynamoDB response — we don't need it downstream
                   ResultPath: "$.ddbResult"
-                  Retry:
-                    - ErrorEquals:
-                        - States.ALL
-                      IntervalSeconds: 2
-                      MaxAttempts: 3
-                      BackoffRate: 2
-                  Catch:
-                    - ErrorEquals:
-                        - States.ALL
-                      ResultPath: "$.error"
-                      Next: SendToDlq
                   End: true
 
                 # -----------------------------------------------------------
@@ -323,53 +295,20 @@ Resources:
                   Resource: "arn:aws:states:::sns:publish"
                   Parameters:
                     TopicArn: !Ref AlertTopic
-                    Subject: "Bad Message"
+                    Subject.$: >-
+                      States.Format('Bad Message — ID: {}', $.parsedBody.messageId)
                     Message:
                       Input:
                         alert: "A message failed validation and was NOT saved to DynamoDB."
-                        rawBody.$: "$.body"
+                        messageId.$: "$.parsedBody.messageId"
+                        status.$: "$.parsedBody.status"
+                        data.$: "$.parsedBody.data"
                         sqsMessageId.$: "$.sqsMessageId"
                         detectedAt.$: "$$.Execution.StartTime"
                   ResultPath: "$.snsResult"
-                  Retry:
-                    - ErrorEquals:
-                        - States.ALL
-                      IntervalSeconds: 2
-                      MaxAttempts: 3
-                      BackoffRate: 2
-                  Catch:
-                    - ErrorEquals:
-                        - States.ALL
-                      ResultPath: "$.error"
-                      Next: SendToDlq
-                  End: true
-
-                SendToDlq:
-                  Type: Task
-                  Resource: "arn:aws:states:::sqs:sendMessage"
-                  Parameters:
-                    QueueUrl: !Ref DeadLetterQueue
-                    MessageBody:
-                      error.$: "$.error"
-                      rawBody.$: "$.body"
-                      sqsMessageId.$: "$.sqsMessageId"
-                      detectedAt.$: "$$.Execution.StartTime"
-                  ResultPath: "$.dlqResult"
                   End: true
 
             # After all items in the batch are processed, end the execution
-            End: true
-
-          SendBatchToDlq:
-            Type: Task
-            Resource: "arn:aws:states:::sqs:sendMessage"
-            Parameters:
-              QueueUrl: !Ref DeadLetterQueue
-              MessageBody:
-                error.$: "$.error"
-                rawBatch.$: "$.batch"
-                detectedAt.$: "$$.Execution.StartTime"
-            ResultPath: "$.dlqResult"
             End: true
 
       Tags:
