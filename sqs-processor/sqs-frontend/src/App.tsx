@@ -7,7 +7,7 @@ const GOOD_TEMPLATE = JSON.stringify(
   null, 2
 );
 const BAD_TEMPLATE = JSON.stringify(
-  { data: "This message has no status field" },
+  { messageId: "msg-401", status: "bad", data: "This is a bad message" },
   null, 2
 );
 

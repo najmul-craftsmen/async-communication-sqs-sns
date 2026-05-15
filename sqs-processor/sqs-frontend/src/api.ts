@@ -1,7 +1,7 @@
-const API_URL = import.meta.env.VITE_API_URL!;
+// const API_URL = import.meta.env.VITE_API_URL!;
 
 export async function sendMessage(payload: object): Promise<void> {
-  const res = await fetch(`${API_URL}/send`, {
+  const res = await fetch(`/prod/send`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
